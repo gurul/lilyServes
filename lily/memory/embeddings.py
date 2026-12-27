@@ -1,25 +1,15 @@
 """Embedding provider for lily.memory.
 
 Default implementation uses OpenAI (`text-embedding-3-small` at 512 dims —
-3x cheaper to store and compare than full width, with negligible quality
-loss at this scale). The provider is injectable so tests — and any future
+a third of the full width to store and compare). The provider is injectable so tests — and any future
 local model — can swap it out. Failures always degrade to lexical-only
 search, never to an error the caller sees.
 """
 from __future__ import annotations
 
 import logging
-import struct
 
 log = logging.getLogger("lily.memory.embed")
-
-
-def pack_vector(vec: list[float]) -> bytes:
-    return struct.pack(f"<{len(vec)}f", *vec)
-
-
-def unpack_vector(blob: bytes) -> list[float]:
-    return list(struct.unpack(f"<{len(blob) // 4}f", blob))
 
 
 class OpenAIEmbedder:

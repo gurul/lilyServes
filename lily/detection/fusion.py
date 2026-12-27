@@ -8,7 +8,7 @@ Sources and design choices (README "Research grounding" has the links):
   so we fix T at WINDOW_N = 5 sentences (our design choice). A constant phi
   keeps a late-call scam from being diluted by a long benign preamble. With
   phi = 1/3, the newest five sentences carry 1 - (2/3)^5 = 87% of the weight.
-- The paper uses one alert threshold (theta_1 = 0.7). Its theta_2 decides
+- The paper uses one alert threshold (theta_1). Its theta_2 decides
   whether the scam-baiting agent may keep talking, not when to alert. Our two
   thresholds THETA_WARN (Medium) and THETA_ALERT (hard alert) are our design
   choice.
@@ -21,7 +21,9 @@ Sources and design choices (README "Research grounding" has the links):
   LLM "scam" verdict, or EWMA >= THETA_ALERT corroborates it. An LLM "safe"
   verdict clears an uncorroborated marker. This rule is our design choice.
 - The LLM verdict is three-way (scam / uncertain / safe). UNCERTAIN keeps
-  watching without alerting. This is our design choice. arXiv:2502.03964
+  watching: its 0.40 risk is below THETA_ALERT, so it cannot alert by itself.
+  A deepfake score above 5/6 can amplify it past 0.60 over several sentences,
+  and that does alert. This is our design choice. arXiv:2502.03964
   (real-time LLM phone-scam detection) reports refining its method for
   precision and studies the trade-off between recall and timeliness.
 - A synthetic-voice score multiplies transcript risk and never alerts by
@@ -76,6 +78,7 @@ _EPS = 1e-9
 def _reaches(value: float, threshold: float) -> bool:
     return value >= threshold - _EPS
 
+
 # EWMA window: phi = 2/(T+1) with T fixed at WINDOW_N sentences.
 WINDOW_N = 5
 PHI = 2.0 / (WINDOW_N + 1.0)
@@ -101,8 +104,6 @@ _VERDICT_RISK = {"scam": 0.90, "uncertain": 0.40, "safe": 0.0}
 
 # Cap on how much a synthetic voice can amplify transcript risk.
 DEEPFAKE_GAIN = 0.6
-
-LEVELS = ("Low", "Medium", "High")
 
 
 @dataclass

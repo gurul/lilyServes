@@ -33,6 +33,7 @@ from lily import screening
 from lily.auth import (
     check_client_token,
     install_access_log_filter,
+    request_base,
     require_twilio_signature,
     stream_param_sig,
     stream_url,
@@ -45,7 +46,7 @@ from lily.config import settings
 from lily.detection.deepfake import check_deepfake, close_http
 from lily.detection.detector import analyze_scam, llm_state
 from lily.detection.heuristics import max_level, score_text
-from lily.events import extract_events, has_event_trigger
+from lily.events import clean_events, extract_events, has_event_trigger
 from lily.hub import IMPORTANT, INFO, NOTABLE, URGENT, hub, push_activity
 from lily.memory import MemoryService, MemoryType
 from lily.memory.operational import MemoryStore, redact
@@ -214,14 +215,21 @@ async def health():
 
 # ----- Twilio voice webhook: screening decision ------------------------------
 
-def _ws_url(request: Request) -> str:
-    base = request.app.state.public_url or str(request.base_url).rstrip("/")
-    return stream_url(base, "")
+def _xml(twiml: str) -> PlainTextResponse:
+    return PlainTextResponse(twiml, media_type="application/xml")
 
 
-def _stream_sig(call_sid: str, caller: str, screened: bool) -> str:
+def _connect_caller(request: Request, call_sid: str, caller: str, screened: bool) -> PlainTextResponse:
+    """Bridge the call and fork its audio to /ws/twilio.
+
+    call_count counts connected calls only: a caller who hangs up at the
+    screen must not earn the known-caller pass by redialing."""
+    _spawn(store.touch_caller(caller))
     token = settings.twilio_auth_token
-    return stream_param_sig(token, call_sid, caller, screened) if token and call_sid else ""
+    sig = stream_param_sig(token, call_sid, caller, screened) if token and call_sid else ""
+    return _xml(screening.twiml_pass(
+        stream_url(request_base(request), ""), settings.forward_to, caller, screened, sig
+    ))
 
 
 @app.post("/twiml")
@@ -241,27 +249,18 @@ async def twiml(request: Request, form: dict = Depends(require_twilio_signature)
             f"Lily declined a call from {caller} (repeat offender).",
             IMPORTANT, call_sid, store,
         ))
-        return PlainTextResponse(screening.twiml_reject(blocked=True), media_type="application/xml")
+        return _xml(screening.twiml_reject(blocked=True))
 
     if route == screening.ROUTE_SCREEN:
-        base = request.app.state.public_url or str(request.base_url).rstrip("/")
         _spawn(push_activity(
             "screening",
             "Lily is screening a caller",
             f"Unrecognized caller {caller} is being asked to identify themselves.",
             INFO, call_sid, store,
         ))
-        return PlainTextResponse(
-            screening.twiml_screen(base + "/screen/result"), media_type="application/xml"
-        )
+        return _xml(screening.twiml_screen(request_base(request) + "/screen/result"))
 
-    # call_count counts connected calls only: a caller who hangs up at the
-    # screen must not earn the known-caller pass by redialing.
-    _spawn(store.touch_caller(caller))
-    xml = screening.twiml_pass(
-        _ws_url(request), settings.forward_to, caller, screened=False, sig=_stream_sig(call_sid, caller, False)
-    )
-    return PlainTextResponse(xml, media_type="application/xml")
+    return _connect_caller(request, call_sid, caller, screened=False)
 
 
 @app.post("/screen/result")
@@ -275,7 +274,7 @@ async def screen_result(request: Request, form: dict = Depends(require_twilio_si
     if not allow:
         # Withheld caller IDs share one bucket: a strike there would block
         # every later anonymous caller.
-        if not screening.is_anonymous(caller):
+        if not is_withheld(caller):
             _spawn(store.add_scam_strike(caller))
         _spawn(push_activity(
             "stayed_safe",
@@ -283,7 +282,7 @@ async def screen_result(request: Request, form: dict = Depends(require_twilio_si
             f"Lily screened a caller ({caller}). {reason}. Call handled.",
             IMPORTANT, call_sid, store,
         ))
-        return PlainTextResponse(screening.twiml_reject(), media_type="application/xml")
+        return _xml(screening.twiml_reject())
 
     # The caller's answer is transcript text: it follows SHARE_TRANSCRIPTS.
     detail = (
@@ -294,11 +293,7 @@ async def screen_result(request: Request, form: dict = Depends(require_twilio_si
     _spawn(push_activity(
         "screen_passed", "Screened caller connected", detail, INFO, call_sid, store,
     ))
-    _spawn(store.touch_caller(caller))
-    xml = screening.twiml_pass(
-        _ws_url(request), settings.forward_to, caller, screened=True, sig=_stream_sig(call_sid, caller, True)
-    )
-    return PlainTextResponse(xml, media_type="application/xml")
+    return _connect_caller(request, call_sid, caller, screened=True)
 
 
 # ----- Twilio media stream ---------------------------------------------------
@@ -470,12 +465,11 @@ async def _on_final_line(call_sid: str, text: str, full_transcript: str) -> None
     # completed across sentences. Feeding the cumulative score every time
     # would add one early signal again on every later sentence, and a long
     # normal call would climb to the alert threshold.
-    heur = score_text(full_transcript)
-    sentence_score = max(score_text(text).score, heur.score - session.heuristic_score)
-    session.heuristic_score = heur.score
+    previous_score = session.scorer.result.score
+    heur = session.scorer.update(full_transcript)
+    sentence_score = max(score_text(text).score, heur.score - previous_score)
     state = session.fusion.on_sentence(heur._replace(score=sentence_score))
     session.scam_level = max_level(session.scam_level, heur.level, state.level)
-    session.heuristic_signals = heur.signals
 
     payload = {
         "event": "transcript_update",
@@ -519,7 +513,8 @@ async def _refine_scam(call_sid: str) -> None:
     try:
         while True:
             session.analysis_dirty = False
-            result = await analyze_scam(session.full_transcript)
+            transcript = session.full_transcript
+            result = await analyze_scam(transcript, session.scorer.update(transcript))
             if registry.get(call_sid) is None:
                 return
             previous = session.scam_level
@@ -571,7 +566,7 @@ async def _escalate_high_risk(session: CallSession, reason: str) -> None:
     if session.fusion.llm_verdict != "scam" or session.struck:
         return
     session.struck = True
-    if not screening.is_anonymous(session.caller):
+    if not is_withheld(session.caller):
         _spawn(store.add_scam_strike(session.caller))
     if settings.auto_intervene:
         _spawn(_intervene(session.call_sid))
@@ -604,6 +599,14 @@ async def _capture_commitment(call_sid: str, caller: str, title: str, when: str)
     operational event twin are linked, so completing one closes both."""
     mem = await memory.remember_commitment(call_sid, caller, title, when)
     return await store.add_event(call_sid, caller, title, when, memory_id=mem.id)
+
+
+async def _complete_event(event_id: int) -> None:
+    """Close a reminder and its linked commitment memory, so the memory
+    leaves recall and the profile card too."""
+    memory_id = await store.complete_event(event_id)
+    if memory_id:
+        _spawn(memory.complete_commitment(memory_id))
 
 
 def _is_scam_call(level: str) -> bool:
@@ -685,7 +688,7 @@ def _capture_facts(call_sid: str, caller: str, facts: list) -> None:
         if not isinstance(fact, dict):
             continue
         kind = str(fact.get("kind", "")).lower()
-        content = str(fact.get("content", "")).strip()
+        content = str(fact.get("content") or "").strip()
         if kind not in _FACT_KINDS or len(content) < 15 or content.lower() in seen:
             continue
         seen.add(content.lower())
@@ -737,29 +740,23 @@ async def _finalize_call(call_sid: str) -> None:
     _spawn(memory.remember_call(
         call_sid, session.caller, str(summary.get("summary", "")), final_level,
     ))
+    captured = await store.events_for_call(call_sid)
     retired: list[int] = []
     if _is_scam_call(final_level):
         # Reminders captured before the call turned High were the scammer's
         # instructions too: close them and their commitment memories.
-        for event in await store.events_for_call(call_sid):
-            memory_id = await store.complete_event(event["id"])
-            if memory_id:
-                _spawn(memory.complete_commitment(memory_id))
+        for event in captured:
+            await _complete_event(event["id"])
             retired.append(event["id"])
     else:
         # Summary-extracted commitments join the same linked write path as
         # mid-call captures; skip ones already captured during the call.
-        seen_titles = {
-            e["title"].lower() for e in await store.events_for_call(call_sid)
-        }
-        for event in summary.get("events", []):
-            if isinstance(event, dict) and event.get("title"):
-                title = str(event["title"])
-                # Stored titles are redacted — compare like with like.
-                if redact(title).lower() in seen_titles:
-                    continue
+        # Stored titles are redacted, so compare like with like.
+        seen_titles = {e["title"].lower() for e in captured}
+        for event in clean_events(summary.get("events")):
+            if redact(event["title"]).lower() not in seen_titles:
                 _spawn(_capture_commitment(
-                    call_sid, session.caller, title, str(event.get("when", ""))
+                    call_sid, session.caller, event["title"], event["when"]
                 ))
         _capture_facts(call_sid, session.caller, summary.get("facts", []))
 
@@ -826,9 +823,14 @@ async def client_ws(websocket: WebSocket):
 
 # ----- Dashboard REST --------------------------------------------------------
 
+def _cap(limit: int, most: int) -> int:
+    """Clamp ?limit=. SQLite reads a negative LIMIT as no limit at all."""
+    return max(0, min(limit, most))
+
+
 @app.get("/api/activity", dependencies=[Depends(require_client_token)])
 async def api_activity(limit: int = 50):
-    return {"activity": await store.recent_activity(min(limit, 200))}
+    return {"activity": await store.recent_activity(_cap(limit, 200))}
 
 
 @app.get("/api/events", dependencies=[Depends(require_client_token)])
@@ -838,17 +840,13 @@ async def api_events():
 
 @app.post("/api/events/{event_id}/complete", dependencies=[Depends(require_client_token)])
 async def api_complete_event(event_id: int):
-    memory_id = await store.complete_event(event_id)
-    if memory_id:
-        # Done in one store means done in both: the COMMITMENT memory twin
-        # leaves recall and the profile card too.
-        _spawn(memory.complete_commitment(memory_id))
+    await _complete_event(event_id)
     return {"ok": True}
 
 
 @app.get("/api/calls", dependencies=[Depends(require_client_token)])
 async def api_calls(limit: int = 20):
-    return {"calls": await store.recent_calls(min(limit, 100))}
+    return {"calls": await store.recent_calls(_cap(limit, 100))}
 
 
 @app.get("/api/caller/{number}", dependencies=[Depends(require_client_token)])
@@ -884,7 +882,7 @@ async def api_memories(
 ):
     """include_inactive exposes superseded/expired rows as an audit trail."""
     return {
-        "memories": await memory.recent(min(limit, 200), memory_type, caller, include_inactive)
+        "memories": await memory.recent(_cap(limit, 200), memory_type, caller, include_inactive)
     }
 
 
@@ -915,7 +913,7 @@ async def api_memories_add(payload: dict):
 
 @app.get("/api/memories/search", dependencies=[Depends(require_client_token)])
 async def api_memories_search(q: str, limit: int = 10, caller: str = ""):
-    return {"memories": await memory.recall(q, limit=min(limit, 50), caller=caller)}
+    return {"memories": await memory.recall(q, limit=_cap(limit, 50), caller=caller)}
 
 
 @app.delete("/api/memories/{memory_id}", dependencies=[Depends(require_client_token)])
@@ -933,11 +931,3 @@ async def api_memories_delete(memory_id: str):
         is_call_record = "phone_call" in target.topics
         await store.scrub_call(target.call_sid, "" if is_call_record else target.content)
     return {"ok": True}
-
-
-# ----- Entry point -----------------------------------------------------------
-
-if __name__ == "__main__":
-    import uvicorn
-
-    uvicorn.run("lily.app:app", host=settings.host, port=settings.port, reload=False)

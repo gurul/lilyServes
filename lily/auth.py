@@ -8,10 +8,21 @@ import logging
 import re
 
 from fastapi import HTTPException, Request, WebSocket
+from starlette.requests import HTTPConnection
 
 from lily.config import settings
 
 log = logging.getLogger("lily.auth")
+
+
+def public_base(conn: HTTPConnection) -> str:
+    """The configured or tunnelled public base URL; "" when there is none."""
+    return settings.public_url or getattr(conn.app.state, "public_url", "")
+
+
+def request_base(request: Request) -> str:
+    """The base URL callers reach us at, falling back to the request's own."""
+    return public_base(request) or str(request.base_url).rstrip("/")
 
 
 def compute_twilio_signature(auth_token: str, url: str, params: dict[str, str]) -> str:
@@ -35,8 +46,7 @@ async def require_twilio_signature(request: Request) -> dict[str, str]:
 
     signature = request.headers.get("X-Twilio-Signature", "")
     # Twilio signs the public URL it called, not the proxied localhost URL.
-    base = settings.public_url or getattr(request.app.state, "public_url", "")
-    url = (base or str(request.base_url).rstrip("/")) + request.url.path
+    url = request_base(request) + request.url.path
     if request.url.query:
         url += "?" + request.url.query
 
@@ -76,12 +86,10 @@ def verify_twilio_ws_signature(websocket: WebSocket) -> bool:
     """Check X-Twilio-Signature on the Media Streams WebSocket handshake.
 
     Twilio signs the handshake like a webhook with no form params, over the
-    wss:// URL from the TwiML <Stream url>. The docs note the URL may need a
-    trailing "/", so both forms are accepted:
+    wss:// URL from the TwiML <Stream url>. Twilio does not pin down whether
+    the signed URL ends in "/", so both forms are accepted:
     https://www.twilio.com/docs/voice/media-streams ("You must also configure
-    your application to validate the X-Twilio-Signature header.") and
-    https://www.twilio.com/docs/usage/security ("For voice WSS handshake
-    requests ... try appending a trailing / character to the URL").
+    your application to validate the X-Twilio-Signature header.")
 
     Returns True without a TWILIO_AUTH_TOKEN (dev mode).
     """
@@ -89,7 +97,7 @@ def verify_twilio_ws_signature(websocket: WebSocket) -> bool:
     if not token:
         return True
     signature = websocket.headers.get("X-Twilio-Signature", "")
-    base = settings.public_url or getattr(websocket.app.state, "public_url", "")
+    base = public_base(websocket)
     if not base or not signature:
         return False
     url = stream_url(base, websocket.url.path)

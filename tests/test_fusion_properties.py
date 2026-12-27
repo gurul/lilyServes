@@ -11,13 +11,12 @@ import random
 import pytest
 
 from lily.detection.fusion import (
-    LEVELS,
     PAYMENT_STAGE_SIGNALS,
     THETA_ALERT,
     THETA_WARN,
     RiskFusion,
 )
-from lily.detection.heuristics import HeuristicResult, max_level
+from lily.detection.heuristics import LEVELS, HeuristicResult, max_level
 
 HISTORIES = 3000
 EPS = 1e-9

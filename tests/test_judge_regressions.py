@@ -85,7 +85,7 @@ class _Pipeline:
         self.broadcasts: list[dict] = []
         self.verdict = verdict
 
-        async def analyze(_transcript):
+        async def analyze(_transcript, _heur=None):
             return {"verdict": self.verdict, "criteria": [], "reasoning": "", "signals": [],
                     "available": True}
 

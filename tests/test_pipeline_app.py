@@ -69,7 +69,7 @@ async def _summary(_lines):
     return {"summary": "x", "risk_level": "low", "events": [], "facts": []}
 
 
-async def _scam_safe(_t):
+async def _scam_safe(_t, _heur=None):
     return {"verdict": "safe", "criteria": [], "reasoning": "", "signals": []}
 
 
@@ -530,3 +530,26 @@ def test_llm_scam_verdict_on_anonymous_caller_adds_no_strike(monkeypatch):
     strikes, alerts, _ = _run_escalate(monkeypatch, "Anonymous", ["scam"])
     assert alerts == ["scam_alert"]
     assert strikes == []
+
+
+# ----- Limits and empty model replies --------------------------------------------
+
+def test_negative_limit_is_not_unlimited(client):
+    # SQLite treats LIMIT -1 as "no limit", which bypassed the 200-row cap.
+    _wait(lambda: client.get("/api/activity").json()["activity"])
+    assert client.get("/api/activity?limit=5").json()["activity"]
+    assert client.get("/api/activity?limit=-1").json()["activity"] == []
+
+
+def test_empty_model_reply_is_an_unavailable_summary(monkeypatch):
+    # An empty reply used to read "No transcript available", risk "low".
+    from lily import summarizer
+
+    async def empty(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(summarizer, "get_client", lambda: None)
+    monkeypatch.setattr(summarizer, "chat_json", empty)
+    result = asyncio.run(summarizer.generate_summary(["Hello."]))
+    assert result["risk_level"] == "unknown"
+    assert "unavailable" in result["summary"]

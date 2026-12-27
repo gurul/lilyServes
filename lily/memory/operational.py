@@ -4,24 +4,22 @@ This is the "Cognitive Continuity" layer — Lily remembers who called, what
 was said, and what was promised, across restarts.
 
 Design notes:
-- WAL mode + a single dedicated writer thread (via asyncio.to_thread and a
-  lock) keeps writes off the event loop without a heavyweight dependency.
+- SqliteDB (WAL mode, one worker thread at a time behind a lock) keeps writes
+  off the event loop without a heavyweight dependency.
 - Privacy first: transcripts are only persisted when RETAIN_TRANSCRIPTS=true,
   and everything stored passes through redact() to scrub number sequences
   that look like SSNs / card numbers / verification codes.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
-import os
 import re
 import sqlite3
 import time
-from typing import Any
 
 from lily.callers import is_withheld
+from lily.memory.database import SqliteDB
 
 log = logging.getLogger("lily.store")
 
@@ -68,6 +66,9 @@ CREATE TABLE IF NOT EXISTS activity (
 CREATE INDEX IF NOT EXISTS idx_calls_number ON calls(number);
 CREATE INDEX IF NOT EXISTS idx_activity_ts ON activity(ts);
 CREATE INDEX IF NOT EXISTS idx_events_number ON events(number);
+CREATE INDEX IF NOT EXISTS idx_events_call ON events(call_sid);
+CREATE INDEX IF NOT EXISTS idx_activity_call ON activity(call_sid);
+CREATE INDEX IF NOT EXISTS idx_calls_started ON calls(started_at);
 """
 
 # Redaction: long digit runs (cards, SSN with/without separators, codes), plus
@@ -85,6 +86,13 @@ _RE_PIN = re.compile(
 # redacted when it passes the Luhn check (or is one unbroken digit run), so
 # separated numbers that merely happen to be long are left alone.
 _RE_CARD = re.compile(r"\b\d(?:" + _SEP + r"\d){12,18}\b")
+# Numbers read out in a card's own layout (4-4-4-4, or 4-6-5 for Amex) are
+# redacted without the Luhn check: speech-to-text can mishear one digit, and
+# an expiry date or CVV read right after the card would join the candidate
+# above and break its check sum.
+_RE_CARD_GROUPS = re.compile(
+    r"\b\d{4}(?:(?:[ \-]{1,2}\d{4}){3}|[ \-]{1,2}\d{6}[ \-]{1,2}\d{5})\b"
+)
 _RE_SSN = re.compile(r"\b\d{3}[- .]?\d{2}[- .]?\d{4}\b")
 # Digit-by-digit dictation of a code: five or more single digits.
 _RE_SPOKEN_DIGITS = re.compile(r"(?<![\d.,:/$])\b\d(?: {1,2}\d){4,}\b(?![.,:/]\d)")
@@ -117,6 +125,7 @@ def redact(text: str) -> str:
     if not text:
         return text
     text = _RE_PIN.sub(lambda m: m.group(1) + m.group(2) + "[redacted code]", text)
+    text = _RE_CARD_GROUPS.sub("[redacted number]", text)
     text = _RE_CARD.sub(_redact_card, text)
     text = _RE_SSN.sub("[redacted number]", text)
     text = _RE_SPOKEN_DIGITS.sub("[redacted code]", text)
@@ -124,50 +133,24 @@ def redact(text: str) -> str:
     return text
 
 
-class MemoryStore:
+class MemoryStore(SqliteDB):
     def __init__(self, data_dir: str, retain_transcripts: bool = False) -> None:
-        os.makedirs(data_dir, exist_ok=True)
-        self._path = os.path.join(data_dir, "lily.db")
+        super().__init__(data_dir, "lily.db")
         self._retain_transcripts = retain_transcripts
-        self._lock = asyncio.Lock()
-        self._conn: sqlite3.Connection | None = None
-        self._closed = False
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._path, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        # A deleted or scrubbed row is overwritten with zeros, not left in a
-        # free page: https://www.sqlite.org/pragma.html#pragma_secure_delete
-        conn.execute("PRAGMA secure_delete=ON")
-        conn.row_factory = sqlite3.Row
+    def _setup(self, conn: sqlite3.Connection) -> None:
         conn.executescript(_SCHEMA)
         # events.memory_id links an event to its COMMITMENT memory twin so
         # completing one closes both. Guarded migration for existing DBs.
         cols = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
         if "memory_id" not in cols:
             conn.execute("ALTER TABLE events ADD COLUMN memory_id TEXT DEFAULT ''")
-            conn.commit()
-        return conn
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_memory ON events(memory_id)")
+        conn.commit()
 
     async def open(self) -> None:
-        self._conn = await asyncio.to_thread(self._connect)
+        await super().open()
         log.info("memory store open at %s", self._path)
-
-    async def close(self) -> None:
-        # Take the lock so no query can be mid-flight on the connection.
-        async with self._lock:
-            if self._conn is not None:
-                await asyncio.to_thread(self._conn.close)
-                self._conn = None
-            self._closed = True
-
-    async def _run(self, fn) -> Any:
-        """Serialize DB work onto a thread, one operation at a time."""
-        async with self._lock:
-            if self._closed or self._conn is None:
-                raise RuntimeError("memory store closed")
-            return await asyncio.to_thread(fn, self._conn)
 
     # ----- callers -----------------------------------------------------------
 

@@ -1,6 +1,7 @@
 """Shared OpenAI client and the post-call structured summary."""
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -20,6 +21,36 @@ def get_client() -> openai.AsyncOpenAI:
     if _client is None:
         _client = openai.AsyncOpenAI(api_key=os.environ["OPENAI_API_KEY"])
     return _client
+
+
+async def chat_json(
+    client: openai.AsyncOpenAI,
+    model: str,
+    system: str,
+    user: str,
+    *,
+    max_tokens: int = 150,
+    temperature: float = 0,
+    timeout: float = 8.0,
+) -> str | None:
+    """One JSON-mode completion; returns the raw reply text, None when the
+    reply carries none. API errors propagate. `user` is redacted here, so no
+    caller text reaches the provider with card numbers or codes in it."""
+    response = await client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": system},
+            {"role": "user", "content": redact(user)},
+        ],
+        temperature=temperature,
+        max_tokens=max_tokens,
+        response_format={"type": "json_object"},
+        timeout=timeout,
+    )
+    try:
+        return response.choices[0].message.content
+    except (AttributeError, IndexError, TypeError):
+        return None
 
 
 SYSTEM_PROMPT = """You are Lily, a gentle call companion for an older adult. \
@@ -54,7 +85,7 @@ def sanitize_summary(result: dict) -> dict:
     for key, default in _FALLBACK.items():
         value = result.get(key)
         if value is None or not isinstance(value, type(default)):
-            result[key] = default
+            result[key] = copy.copy(default)
     return result
 
 
@@ -62,26 +93,21 @@ async def generate_summary(transcript_lines: list[str]) -> dict:
     """Structured post-call analysis over a PII-sanitized transcript. Never
     raises; returns a fallback dict."""
     if not transcript_lines:
-        return dict(_FALLBACK)
+        return copy.deepcopy(_FALLBACK)
 
     try:
-        response = await get_client().chat.completions.create(
-            model=settings.summary_model,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": redact("\n".join(transcript_lines))},
-            ],
-            temperature=0.2,
-            max_tokens=500,
-            response_format={"type": "json_object"},
-            timeout=20.0,
+        content = await chat_json(
+            get_client(), settings.summary_model, SYSTEM_PROMPT, "\n".join(transcript_lines),
+            max_tokens=500, temperature=0.2, timeout=20.0,
         )
-        result = json.loads(response.choices[0].message.content or "{}")
-        return sanitize_summary(result)
+        if not content:
+            raise ValueError("empty model reply")
+        return sanitize_summary(json.loads(content))
     except Exception as e:
         log.warning("summary generation failed: %s", e)
-        fallback = dict(_FALLBACK)
-        fallback["summary"] = "Summary unavailable — review the call transcript."
-        fallback["risk_level"] = "unknown"
-        fallback["recommended_action"] = "Review transcript manually"
-        return fallback
+        return {
+            **copy.deepcopy(_FALLBACK),
+            "summary": "Summary unavailable — review the call transcript.",
+            "risk_level": "unknown",
+            "recommended_action": "Review transcript manually",
+        }

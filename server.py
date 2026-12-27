@@ -1,5 +1,5 @@
 """Entry point shim — `python server.py` runs the lily FastAPI app."""
-from lily.app import app  # noqa: F401  (uvicorn string target below is canonical)
+from lily.app import app  # noqa: F401
 
 if __name__ == "__main__":
     import uvicorn

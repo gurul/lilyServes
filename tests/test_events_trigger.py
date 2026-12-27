@@ -1,4 +1,4 @@
-from lily.events import has_event_trigger
+from lily.events import clean_events, has_event_trigger
 
 
 def test_pharmacy_pickup_triggers():
@@ -22,3 +22,15 @@ def test_smalltalk_does_not_trigger():
     assert not has_event_trigger("How's the weather over there?")
     assert not has_event_trigger("It was lovely talking to you.")
     assert not has_event_trigger("")
+
+
+def test_null_fields_are_empty_not_the_text_none():
+    # json_object mode allows explicit nulls: {"when": null} used to store a
+    # reminder that read "Pick up prescription — None".
+    events = [
+        {"title": "Pick up prescription", "when": None},
+        {"title": None, "when": "Friday"},
+        "not an object",
+    ]
+    assert clean_events(events) == [{"title": "Pick up prescription", "when": ""}]
+    assert clean_events(None) == []

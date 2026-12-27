@@ -54,7 +54,8 @@ RETENTION_DAYS = 180.0
 URGENCY_SCALE_DAYS = 3.0
 
 # Cosine calibration anchors for text-embedding-3-small@512: below the floor
-# is noise, above the ceiling is a near-duplicate.
+# is noise, above the ceiling is a near-duplicate. Our estimates, not published
+# figures.
 COS_FLOOR = 0.25
 COS_CEIL = 0.75
 # Minimum relevance evidence before salience is even considered.
@@ -130,6 +131,10 @@ class MemoryService:
         """Expire past-due memories and purge long-retired rows."""
         self._last_sweep = now
         expired = await self.db.expire_due(now)
+        for memory_id in expired:
+            # Close the event twin too, or a past reminder stays open on the
+            # dashboard forever. A no-op for memories without a linked event.
+            await lifecycle._fire(self.on_commitment_retired, memory_id)
         purged = await self.db.purge_dead(now - RETENTION_DAYS * 86400.0)
         if expired or purged:
             log.info("sweep: expired %d, purged %d", len(expired), purged)
@@ -242,8 +247,8 @@ class MemoryService:
         now = time.time()
         ranked: list[tuple[float, Memory]] = []
         for mid, memory in memories.items():
-            if memory.status != MemoryStatus.ACTIVE:
-                continue
+            if memory.status != MemoryStatus.ACTIVE or 0 < memory.expires_at <= now:
+                continue  # retired, or past due and not swept yet
             lex = lexical.get(mid, 0.0)
             if query_vec is not None:
                 cos = semantic.get(mid, 0.0)
@@ -294,37 +299,38 @@ class MemoryService:
     ) -> list[tuple[float, Memory]]:
         """Greedy MMR over the top of the ranking: drop near-duplicates, favor
         results that add information over ones that repeat it."""
-        if len(ranked) <= 1:
+        if len(ranked) <= 1 or limit <= 0:
             return ranked[:limit]
         pool = ranked[: max(limit * 3, 15)]
         vectors = await self.db.get_vectors([m.id for _, m in pool])
+
+        words = {m.id: set(m.content.lower().split()) for _, m in pool}
 
         def sim(a: Memory, b: Memory) -> float:
             va, vb = vectors.get(a.id), vectors.get(b.id)
             if va is not None and vb is not None:
                 return float(va @ vb)
-            ta = set(a.content.lower().split())
-            tb = set(b.content.lower().split())
-            return len(ta & tb) / len(ta | tb) if ta and tb else 0.0
+            return lifecycle._jaccard(words[a.id], words[b.id])
 
-        selected: list[tuple[float, Memory]] = []
-        remaining = list(pool)
-        while remaining and len(selected) < limit:
-            best_idx, best_mmr = None, -math.inf
-            drop: set[int] = set()
-            for i, (score, memory) in enumerate(remaining):
-                max_sim = max((sim(memory, s) for _, s in selected), default=0.0)
-                if max_sim > DUP_SIM:
-                    drop.add(i)
-                    continue
-                mmr = MMR_LAMBDA * score - (1 - MMR_LAMBDA) * max_sim
-                if mmr > best_mmr:
-                    best_idx, best_mmr = i, mmr
-            if best_idx is None:
+        # The top result always leads. Each candidate carries its highest
+        # similarity to the selected set, so one round compares it with the
+        # newest pick only.
+        selected = [pool[0]]
+        remaining = [(score, memory, -math.inf) for score, memory in pool[1:]]
+        while len(selected) < limit:
+            newest = selected[-1][1]
+            remaining = [
+                (score, memory, max_sim) for score, memory, prev in remaining
+                if (max_sim := max(prev, sim(memory, newest))) <= DUP_SIM
+            ]
+            if not remaining:
                 break
-            selected.append(remaining[best_idx])
-            drop.add(best_idx)
-            remaining = [r for i, r in enumerate(remaining) if i not in drop]
+            best = max(
+                range(len(remaining)),
+                key=lambda i: MMR_LAMBDA * remaining[i][0] - (1 - MMR_LAMBDA) * remaining[i][2],
+            )
+            score, memory, _ = remaining.pop(best)
+            selected.append((score, memory))
         return selected
 
     async def recent(

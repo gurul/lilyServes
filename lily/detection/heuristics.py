@@ -7,8 +7,9 @@ asynchronously. Patterns are compiled once at import.
 Rule sources. Each scam family added for elder-targeted phone fraud cites the
 consumer-protection page that describes it. The FBI IC3 2024 Internet Crime
 Report (https://www.ic3.gov/AnnualReport/Reports/2024_IC3Report.pdf) lists
-Tech Support ($982,440,006) and Government Impersonation ($208,096,366) among
-the largest losses reported by people over 60. The weights and thresholds
+losses of $982,440,006 to Tech Support and $208,096,366 to Government
+Impersonation for people over 60; both rose in the 2025 report
+(https://www.ic3.gov/AnnualReport/Reports/2025_IC3Report.pdf). The weights and thresholds
 are our design choices, not values from those sources.
 """
 from __future__ import annotations
@@ -143,29 +144,75 @@ def _normalize(text: str) -> str:
     return text.replace("’", "'").replace("‘", "'")
 
 
+# A new match must touch the new text, and no pattern can span this many
+# characters of ordinary text (the longest needs under 300), so appended text
+# is searched together with this much of what came before it.
+_LOOKBACK_CHARS = 512
+# Runs of whitespace or a huge "word" could stretch a match past the lookback.
+_IRREGULAR = re.compile(r"\s{2}|\S{41}")
+
+
+class TranscriptScorer:
+    """score_text() for a transcript that grows one sentence at a time.
+
+    A pattern that matched stays matched when text is appended after a space,
+    so each update searches only for the patterns still missing, and only near
+    the new text. The result always equals score_text() of the whole
+    transcript, at a cost that does not grow with the length of the call.
+    """
+
+    def __init__(self) -> None:
+        self._text = ""
+        self._found: set[str] = set()
+        self._medicare = False
+        self._medicare_id = False
+        self.result = HeuristicResult("Low", 0, [])
+
+    def update(self, text: str) -> HeuristicResult:
+        """Score `text`, the whole transcript so far."""
+        old = self._text
+        if text == old:
+            return self.result
+        if not old or not (text.startswith(old) and text[len(old)].isspace()):
+            self.__init__()
+            old = ""
+        # Cut at a space: a cut inside a word would create a false \b.
+        start = text.rfind(" ", 0, max(0, len(old) - _LOOKBACK_CHARS)) + 1
+        window = text[start:]
+        if start and _IRREGULAR.search(window):
+            window = text
+        self._text = text
+        self._search(_normalize(window))
+        self.result = self._score()
+        return self.result
+
+    def _search(self, window: str) -> None:
+        self._found.update(
+            name for name, _, pattern in _RULES
+            if name not in self._found and pattern.search(window)
+        )
+        self._medicare = self._medicare or bool(_MEDICARE.search(window))
+        self._medicare_id = self._medicare_id or bool(_MEDICARE_ID.search(window))
+
+    def _score(self) -> HeuristicResult:
+        signals = [name for name, _, _ in _RULES if name in self._found]
+        if _GOV not in signals and (
+            self._medicare_id or (self._medicare and "payment demand" in signals)
+        ):
+            signals.append(_GOV)
+        score = sum(_WEIGHTS[name] for name in signals)
+        if score >= HIGH_THRESHOLD:
+            level = "High"
+        elif score >= MEDIUM_THRESHOLD:
+            level = "Medium"
+        else:
+            level = "Low"
+        return HeuristicResult(level, score, signals)
+
+
 def score_text(text: str) -> HeuristicResult:
-    """Score a transcript (or message body). Sub-millisecond for call-length text."""
-    if not text:
-        return HeuristicResult("Low", 0, [])
-    text = _normalize(text)
-    score = 0
-    signals: list[str] = []
-    for name, weight, pattern in _RULES:
-        if pattern.search(text):
-            score += weight
-            signals.append(name)
-    if _GOV not in signals and _MEDICARE.search(text) and (
-        "payment demand" in signals or _MEDICARE_ID.search(text)
-    ):
-        score += _WEIGHTS[_GOV]
-        signals.append(_GOV)
-    if score >= HIGH_THRESHOLD:
-        level = "High"
-    elif score >= MEDIUM_THRESHOLD:
-        level = "Medium"
-    else:
-        level = "Low"
-    return HeuristicResult(level, score, signals)
+    """Score a sentence, a message body, or a whole transcript from scratch."""
+    return TranscriptScorer().update(text or "")
 
 
 def max_level(*levels: str) -> str:

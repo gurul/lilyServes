@@ -9,10 +9,12 @@ import os
 import sqlite3
 import time
 
+import numpy as np
 import pytest
 
 from lily.memory import MemoryService, MemoryStatus, MemoryType, lifecycle
 from lily.memory.operational import MemoryStore, redact
+from lily.memory.vector_index import VectorIndex, unit
 
 
 class TableEmbedder:
@@ -156,6 +158,17 @@ def test_separated_card_candidate_needs_luhn():
     # 16 digits, dot-separated, Luhn-invalid: not a card.
     assert redact("ref 1234.5678.1234.5678") == "ref 1234.5678.1234.5678"
     assert "4111" not in redact("ref 4111.1111.1111.1111")  # Luhn-valid
+
+
+@pytest.mark.parametrize("text", [
+    "card 4111 1111 1111 1111 12/26",       # expiry read right after the number
+    "card 4111-1111-1111-1111 123",         # CVV read right after the number
+    "card 4111 1111 1111 1112",             # one misheard digit
+    "amex 3782 822463 10005 12/26",
+])
+def test_card_shaped_groups_are_redacted_without_luhn(text):
+    cleaned = redact(text)
+    assert "1111" not in cleaned and "822463" not in cleaned
 
 
 # ----- 4. forget() closes the linked event twin -----------------------------
@@ -365,4 +378,155 @@ def test_punctuated_query_matches(tmp_path, query):
         await svc.close()
         assert hits and hits[0][1] >= plain[0][1]
         assert len(recalled) == 1
+    asyncio.run(run())
+
+
+# ----- 9. calendar-week dates, evening hours, and expiry ---------------------
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Monday next week", (2026, 10, 19, 23, 59)),
+    ("Friday next week at 10 am", (2026, 10, 23, 10, 0)),
+    ("Thursday next week", (2026, 10, 22, 23, 59)),
+])
+def test_weekday_next_week_is_the_next_calendar_week(new_york_tz, text, expected):
+    ref = _ts(2026, 10, 15, 10, 0)  # Thursday
+    assert _local(lifecycle.resolve_when(text, ref)) == expected
+
+
+def test_tonight_at_a_bare_hour_is_evening(new_york_tz):
+    ref = _ts(2026, 10, 15, 10, 0)
+    assert _local(lifecycle.resolve_when("tonight at 8", ref)) == (2026, 10, 15, 20, 0)
+    assert _local(lifecycle.resolve_when("tomorrow at 8", ref)) == (2026, 10, 16, 8, 0)
+
+
+def test_expired_commitment_closes_linked_event(tmp_path):
+    async def run():
+        svc = MemoryService.lexical_only(str(tmp_path))
+        await svc.open()
+        store = MemoryStore(str(tmp_path))
+        await store.open()
+        svc.on_commitment_retired = store.complete_event_by_memory
+        now = time.time()
+        past = await svc.remember("Pharmacy pickup", MemoryType.COMMITMENT, expires_at=now - 60)
+        later = await svc.remember("Dentist visit", MemoryType.COMMITMENT, expires_at=now + 3600)
+        await store.add_event("CA1", "+15550002222", "Pharmacy pickup", "", memory_id=past.id)
+        await store.add_event("CA2", "+15550002222", "Dentist visit", "", memory_id=later.id)
+        await svc._sweep(now)
+        events = await store.open_events()
+        await svc.close()
+        await store.close()
+        assert [e["title"] for e in events] == ["Dentist visit"]
+    asyncio.run(run())
+
+
+def test_past_due_memory_is_not_recalled_before_the_sweep(tmp_path):
+    async def run():
+        svc = MemoryService.lexical_only(str(tmp_path))
+        await svc.open()  # sweeps now, so the next sweep is an hour away
+        await svc.remember("Pharmacy pickup", MemoryType.COMMITMENT,
+                           expires_at=time.time() - 60)
+        hits = await svc.recall("pharmacy pickup")
+        await svc.close()
+        assert hits == []
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("old_expiry,new_expiry,expected", [
+    (2e9, 3e9, 3e9),  # the later date survives
+    (3e9, 2e9, 3e9),
+    (2e9, 0.0, 0.0),  # 0 = never expires, from either row
+    (0.0, 2e9, 0.0),
+])
+def test_merge_keeps_the_later_expiry(tmp_path, old_expiry, new_expiry, expected):
+    async def run():
+        svc = MemoryService.lexical_only(str(tmp_path))
+        await svc.open()
+        old = await svc.remember("Neighbor waters the plants", caller="+15550003333", expires_at=old_expiry)
+        await _drain(svc)
+        await svc.remember("Neighbor waters the plants", caller="+15550003333", expires_at=new_expiry)
+        await _drain(svc)
+        rows = await svc.db.recent()
+        await svc.close()
+        assert [(m.id, m.expires_at) for m in rows] == [(old.id, expected)]
+    asyncio.run(run())
+
+
+# ----- 10. vector index ------------------------------------------------------
+
+
+def test_vector_index_matches_a_brute_force_model():
+    """Random put/replace/remove, across capacity growth, against a dict."""
+    rng = np.random.default_rng(7)
+    index, model = VectorIndex(), {}
+    for step in range(1500):
+        mid = f"m{rng.integers(300)}"
+        if rng.random() < 0.3:
+            index.remove(mid)
+            model.pop(mid, None)
+        else:
+            caller, kind = model[mid][:2] if mid in model else (
+                f"+{rng.integers(4)}" if rng.random() < 0.8 else "", f"t{rng.integers(3)}")
+            vec = unit(rng.normal(size=8))
+            assert index.put(mid, caller, kind, vec)
+            model[mid] = (caller, kind, vec)
+        if step % 100 == 0:
+            query = unit(rng.normal(size=8))
+            for caller, kinds in (("", None), ("+1", None), ("", ["t0"]), ("+9", ["t1", "t2"])):
+                want = sorted(
+                    ((float(v @ query), i) for i, (c, k, v) in model.items()
+                     if (not caller or c in ("", caller)) and (not kinds or k in kinds)),
+                    reverse=True)[:10]
+                got = index.search(query, 10, caller, kinds)
+                assert [i for i, _ in got] == [i for _, i in want]
+                assert [s for _, s in got] == pytest.approx([s for s, _ in want], abs=1e-6)
+    assert sorted(index.ids) == sorted(model) and len(index) > 64
+    assert not index.put("other-dim", "", "t0", unit(np.ones(4)))
+    copy = index.get(index.ids[:1])[index.ids[0]]
+    copy[:] = 0
+    assert np.linalg.norm(index.get(index.ids[:1])[index.ids[0]]) == pytest.approx(1.0)
+
+
+# ----- 11. defects found while proving the lifecycle rules in Lean -----------
+
+
+def test_two_errands_at_the_same_time_both_stay_open(tmp_path):
+    """Both list the caller as an entity; that must not make one replace the other."""
+    async def run():
+        svc = MemoryService.lexical_only(str(tmp_path))
+        await svc.open()
+        for title in ("Dentist appointment", "Pharmacy pickup"):
+            await svc.remember_commitment("CA1", "+15550004444", title, "Friday at 4:00 pm")
+            await _drain(svc)
+        active = {m.content.split(" —")[0] for m in await svc.db.recent()}
+        await svc.close()
+        assert active == {"Dentist appointment", "Pharmacy pickup"}
+    asyncio.run(run())
+
+
+def test_a_retired_memory_cannot_supersede_another(tmp_path):
+    """Otherwise two overlapping maintenance runs can retire every copy."""
+    async def run():
+        svc = MemoryService.lexical_only(str(tmp_path))
+        await svc.open()
+        old = await svc.remember("Pickup is on Friday", MemoryType.PERSON)
+        new = await svc.remember("Lunch with Rosa", MemoryType.PERSON)
+        await svc.db.set_status(new.id, MemoryStatus.EXPIRED)
+        assert not await svc.db.set_status(old.id, MemoryStatus.SUPERSEDED, new.id)
+        assert (await svc.get(old.id)).status == MemoryStatus.ACTIVE
+        await svc.close()
+    asyncio.run(run())
+
+
+def test_reinforced_episode_stops_fading(tmp_path):
+    """0.45 fades after 90 days; reinforced to 0.50 it is kept, like any 0.50 episode."""
+    async def run():
+        svc = MemoryService.lexical_only(str(tmp_path))
+        await svc.open()
+        for _ in range(2):
+            await svc.remember("Neighbor waters the plants", caller="+15550003333", importance=0.45)
+            await _drain(svc)
+        [row] = await svc.db.recent()
+        await svc.close()
+        assert row.importance == pytest.approx(0.5) and row.expires_at == 0
     asyncio.run(run())

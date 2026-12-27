@@ -12,8 +12,7 @@ import logging
 import re
 
 from lily.config import settings
-from lily.memory.operational import redact
-from lily.summarizer import get_client
+from lily.summarizer import chat_json, get_client
 
 log = logging.getLogger("lily.events")
 
@@ -36,6 +35,18 @@ def has_event_trigger(text: str) -> bool:
     return bool(text and _TRIGGER.search(text))
 
 
+def clean_events(events: object) -> list[dict]:
+    """Model output to [{"title", "when"}]: drops non-objects and entries with
+    no title. A null field is empty, not the text "None"."""
+    if not isinstance(events, list):
+        return []
+    cleaned = [
+        {key: str(e.get(key) or "").strip() for key in ("title", "when")}
+        for e in events if isinstance(e, dict)
+    ]
+    return [e for e in cleaned if e["title"]]
+
+
 async def extract_events(sentence: str) -> list[dict]:
     """Extract {"title", "when"} commitments from a final transcript line.
 
@@ -44,24 +55,8 @@ async def extract_events(sentence: str) -> list[dict]:
     if not sentence.strip():
         return []
     try:
-        response = await get_client().chat.completions.create(
-            model=settings.event_model,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": redact(sentence)},
-            ],
-            temperature=0,
-            max_tokens=150,
-            response_format={"type": "json_object"},
-            timeout=8.0,
-        )
-        data = json.loads(response.choices[0].message.content or "{}")
-        events = data.get("events", [])
-        return [
-            {"title": str(e.get("title", "")).strip(), "when": str(e.get("when", "")).strip()}
-            for e in events
-            if isinstance(e, dict) and str(e.get("title", "")).strip()
-        ]
+        content = await chat_json(get_client(), settings.event_model, SYSTEM_PROMPT, sentence)
+        return clean_events(json.loads(content or "{}").get("events"))
     except Exception as e:
         log.warning("event extraction failed: %s", e)
         return []
