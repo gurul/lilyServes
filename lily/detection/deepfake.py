@@ -57,10 +57,11 @@ async def check_deepfake(mulaw_bytes: bytes) -> dict:
 
         # Response: {"output": [{"classes": [{"class": "ai_generated_audio", "value": 0.02}, ...]}]}
         classes = data["output"][0]["classes"]
-        ai_score = next(
-            (c["value"] for c in classes if c["class"] == "ai_generated_audio"),
-            0.0,
-        )
+        ai_score = next((c["value"] for c in classes if c["class"] == "ai_generated_audio"), None)
+        if ai_score is None:
+            # No score is not a clean score: report "unknown", never 0.0.
+            log.warning("Hive AI reply has no ai_generated_audio class")
+            return {"score": None, "is_deepfake": False}
         return {
             "score": round(ai_score, 4),
             "is_deepfake": ai_score >= DEEPFAKE_THRESHOLD,

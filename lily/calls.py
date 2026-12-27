@@ -1,24 +1,22 @@
 """Per-call session state supporting any number of concurrent calls."""
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from lily.detection.fusion import RiskFusion
+from lily.detection.heuristics import TranscriptScorer
 
 
 @dataclass
 class CallSession:
     call_sid: str
     caller: str = "unknown"
-    started_at: float = field(default_factory=time.time)
     stream_session: Any = None  # GoogleStreamingSession
     transcript: list[str] = field(default_factory=list)
     scam_level: str = "Low"
     scam_reasoning: str = ""
-    heuristic_signals: list[str] = field(default_factory=list)
-    heuristic_score: int = 0  # regex score of the whole transcript so far
+    scorer: TranscriptScorer = field(default_factory=TranscriptScorer)
     fusion: RiskFusion = field(default_factory=RiskFusion)
     deepfake_score: float | None = None
     deepfake_buffer: bytearray = field(default_factory=bytearray)
@@ -30,6 +28,10 @@ class CallSession:
     analysis_dirty: bool = False
     intervened: bool = False  # urgent alert already sent
     struck: bool = False      # scam strike already recorded for this call
+
+    @property
+    def heuristic_signals(self) -> list[str]:
+        return self.scorer.result.signals
 
     @property
     def full_transcript(self) -> str:

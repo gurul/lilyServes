@@ -15,7 +15,13 @@ import logging
 from xml.sax.saxutils import escape
 
 from lily.callers import is_withheld
-from lily.detection.heuristics import score_text
+from lily.detection.heuristics import (
+    CREDENTIAL_SIGNALS,
+    IMPERSONATION_SIGNALS,
+    PAYMENT_SIGNALS,
+    THREAT_SIGNALS,
+    score_text,
+)
 
 log = logging.getLogger("lily.screening")
 
@@ -76,13 +82,6 @@ def assess_screen_answer(speech: str) -> tuple[bool, str]:
     - otherwise bridged (the live call is still transcribed and scored).
     Returns (allow, reason).
     """
-    from lily.detection.heuristics import (
-        CREDENTIAL_SIGNALS,
-        IMPERSONATION_SIGNALS,
-        PAYMENT_SIGNALS,
-        THREAT_SIGNALS,
-    )
-
     text = (speech or "").strip()
     if not text:
         return False, "Caller gave no response to screening"
@@ -104,7 +103,7 @@ def twiml_pass(
 
     The caller number and screening flag ride along as Stream custom
     parameters so the media-stream handler doesn't need a DB lookup. `sig`
-    (HMAC of the CallSid) lets the handler reject a forged `start` event.
+    (HMAC of the CallSid, caller and screened flag) lets the handler reject a forged `start` event.
     """
     sig_param = f'\n      <Parameter name="sig" value="{escape(sig)}" />' if sig else ""
     return f"""<?xml version="1.0" encoding="UTF-8"?>

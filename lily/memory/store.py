@@ -1,26 +1,24 @@
 """SQLite persistence for lily.memory.
 
-Same event-loop discipline as the rest of lilyServes: WAL mode, every DB
-operation runs on a worker thread behind a lock. FTS5 provides lexical
-(BM25) retrieval with an automatic LIKE fallback when the SQLite build
-lacks FTS5. Embeddings live in a float32 BLOB column and are mirrored in
-an in-process numpy matrix so cosine search never touches the disk.
+FTS5 provides lexical (BM25) retrieval with an automatic LIKE fallback when
+the SQLite build lacks FTS5. Embeddings live in a float32 BLOB column and are
+mirrored in an in-process VectorIndex, so cosine search never touches the disk.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
-import os
 import re
 import sqlite3
 import time
 
 import numpy as np
 
-from lily.memory.embeddings import pack_vector
-from lily.memory.models import Memory
+from lily.memory.database import SqliteDB
+from lily.memory.lifecycle import EPISODE_TTL_IMPORTANCE_FLOOR
+from lily.memory.models import Memory, MemoryType
 from lily.memory.operational import redact
+from lily.memory.vector_index import VectorIndex, unit
 
 log = logging.getLogger("lily.memory.store")
 
@@ -93,31 +91,15 @@ END;
 """
 
 
-class MemoryDB:
+class MemoryDB(SqliteDB):
     def __init__(self, data_dir: str) -> None:
-        os.makedirs(data_dir, exist_ok=True)
-        self._path = os.path.join(data_dir, "lily_memory.db")
-        self._lock = asyncio.Lock()
-        self._conn: sqlite3.Connection | None = None
-        self._closed = False
+        super().__init__(data_dir, "lily_memory.db")
         self.fts_enabled = False
-        # In-process vector index: parallel lists kept in insert order.
-        self._vec_ids: list[str] = []
-        self._vec_callers: list[str] = []
-        self._vec_types: list[str] = []
-        self._vectors: np.ndarray | None = None  # unit-normalized rows
+        self.index = VectorIndex()
 
     # ----- lifecycle ---------------------------------------------------------
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._path, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        # forget() must not leave plaintext in freed pages.
-        # https://www.sqlite.org/pragma.html#pragma_secure_delete: "When
-        # secure_delete is on, SQLite overwrites deleted content with zeros."
-        conn.execute("PRAGMA secure_delete=ON")
-        conn.row_factory = sqlite3.Row
+    def _setup(self, conn: sqlite3.Connection) -> None:
         conn.executescript(_SCHEMA)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(memories)")}
         for col, ddl in _MIGRATIONS:
@@ -160,7 +142,7 @@ class MemoryDB:
             for trigger in ("memories_ai", "memories_ad", "memories_au"):
                 conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
             conn.commit()
-        return conn
+        self._load_vectors(conn)
 
     @staticmethod
     def _enable_fts_secure_delete(conn: sqlite3.Connection) -> None:
@@ -183,96 +165,34 @@ class MemoryDB:
         except sqlite3.OperationalError as e:
             log.warning("FTS5 secure-delete not enabled (%s)", e)
 
-    def _index_put_locked(self, memory_id: str, caller: str, memory_type: str,
-                          vec: np.ndarray) -> None:
-        """Insert or replace a unit vector in the in-process index. Caller
-        holds _lock."""
-        if self._vectors is not None and vec.shape[0] != self._vectors.shape[1]:
-            log.warning(
-                "embedding dim %d != index dim %d — stored to DB only",
-                vec.shape[0], self._vectors.shape[1],
-            )
-            return
-        if memory_id in self._vec_ids:
-            # Copy-on-write keeps vector_search's matrix snapshot immutable.
-            replaced = self._vectors.copy()
-            replaced[self._vec_ids.index(memory_id)] = vec
-            self._vectors = replaced
-            return
-        self._vec_ids.append(memory_id)
-        self._vec_callers.append(caller or "")
-        self._vec_types.append(memory_type)
-        if self._vectors is None:
-            self._vectors = vec.reshape(1, -1)
-        else:
-            self._vectors = np.vstack([self._vectors, vec])
-
     def _load_vectors(self, conn: sqlite3.Connection) -> None:
-        rows = conn.execute(
+        self.index = VectorIndex()
+        bad = []
+        for row in conn.execute(
             "SELECT id, caller, memory_type, embedding FROM memories "
             "WHERE embedding IS NOT NULL AND status = 'active'"
-        ).fetchall()
-        ids, callers, types, mats, bad = [], [], [], [], []
-        dim = None
-        for row in rows:
+        ):
             blob = row["embedding"]
-            if not isinstance(blob, bytes) or len(blob) == 0 or len(blob) % 4:
-                bad.append(row["id"])
-                continue
-            try:
-                vec = np.frombuffer(blob, dtype=np.float32)
-            except ValueError:
-                bad.append(row["id"])
-                continue
-            if dim is None:
-                dim = vec.shape[0]
-            norm = np.linalg.norm(vec)
-            if vec.shape[0] != dim or not np.isfinite(norm) or norm == 0:
-                bad.append(row["id"])
-                continue
-            ids.append(row["id"])
-            callers.append(row["caller"] or "")
-            types.append(row["memory_type"])
-            mats.append(vec / norm)
+            vec = None
+            if isinstance(blob, bytes) and blob and len(blob) % 4 == 0:
+                vec = unit(np.frombuffer(blob, dtype=np.float32))
+            if vec is None or not self.index.put(row["id"], row["caller"], row["memory_type"], vec):
+                bad.append((row["id"],))
         if bad:
             # NULL the unreadable blobs so the rows lazily re-embed instead of
             # poisoning every future load.
-            conn.executemany(
-                "UPDATE memories SET embedding = NULL WHERE id = ?", [(b,) for b in bad]
-            )
+            conn.executemany("UPDATE memories SET embedding = NULL WHERE id = ?", bad)
             conn.commit()
             log.warning("dropped %d unreadable embeddings; they will re-embed", len(bad))
-        self._vec_ids = ids
-        self._vec_callers = callers
-        self._vec_types = types
-        self._vectors = np.vstack(mats) if mats else None
-        log.info("loaded %d memory vectors", len(ids))
+        log.info("loaded %d memory vectors", len(self.index))
 
     async def open(self) -> None:
-        def setup():
-            conn = self._connect()
-            self._load_vectors(conn)
-            return conn
-
-        self._conn = await asyncio.to_thread(setup)
+        await super().open()
         log.info("lily.memory open at %s (fts=%s)", self._path, self.fts_enabled)
 
-    async def close(self) -> None:
-        # Take the lock so no query can be mid-flight on the connection.
-        async with self._lock:
-            if self._conn is not None:
-                await asyncio.to_thread(self._conn.close)
-                self._conn = None
-            self._closed = True
-
-    def _conn_or_raise(self) -> sqlite3.Connection:
-        if self._closed or self._conn is None:
-            raise RuntimeError("memory store closed")
-        return self._conn
-
-    async def _run(self, fn):
-        async with self._lock:
-            return await asyncio.to_thread(fn, self._conn_or_raise())
+    def _index_put(self, memory_id: str, caller: str, memory_type: str, vec: np.ndarray) -> None:
+        if not self.index.put(memory_id, caller, memory_type, vec):
+            log.warning("embedding dim %d differs from the index — stored to DB only", len(vec))
 
     # ----- writes ------------------------------------------------------------
 
@@ -290,7 +210,7 @@ class MemoryDB:
         await self._run(w)
 
     async def set_embedding(self, memory_id: str, vector: list[float]) -> None:
-        blob = pack_vector(vector)
+        blob = np.asarray(vector, dtype=np.float32).tobytes()
 
         def w(conn: sqlite3.Connection):
             cur = conn.execute(
@@ -303,30 +223,16 @@ class MemoryDB:
                 "SELECT caller, memory_type, status FROM memories WHERE id = ?", (memory_id,)
             ).fetchone()
 
-        vec = np.asarray(vector, dtype=np.float32)
-        norm = np.linalg.norm(vec)
+        vec = unit(vector)
         # DB write and index mutation share one critical section so a
         # concurrent delete() can never leave a ghost vector in RAM.
         async with self._lock:
-            row = await asyncio.to_thread(w, self._conn_or_raise())
-            if row is None or norm == 0:
+            row = await self._run_locked(w)
+            if row is None or vec is None:
                 return  # memory deleted before the embedding landed, or degenerate
             if row["status"] != "active":
                 return  # retired mid-flight: blob kept, but no ghost index row
-            self._index_put_locked(memory_id, row["caller"], row["memory_type"],
-                                   vec / norm)
-
-    def _evict_vector_locked(self, memory_id: str) -> None:
-        """Remove a memory's row from the in-process index. Caller holds _lock."""
-        if memory_id in self._vec_ids:
-            idx = self._vec_ids.index(memory_id)
-            self._vec_ids.pop(idx)
-            self._vec_callers.pop(idx)
-            self._vec_types.pop(idx)
-            if self._vectors is not None:
-                self._vectors = np.delete(self._vectors, idx, axis=0)
-                if self._vectors.shape[0] == 0:
-                    self._vectors = None
+            self._index_put(memory_id, row["caller"], row["memory_type"], vec)
 
     async def delete(self, memory_id: str) -> bool:
         def w(conn: sqlite3.Connection):
@@ -335,9 +241,9 @@ class MemoryDB:
             return cur.rowcount > 0
 
         async with self._lock:
-            deleted = await asyncio.to_thread(w, self._conn_or_raise())
+            deleted = await self._run_locked(w)
             if deleted:
-                self._evict_vector_locked(memory_id)
+                self.index.remove(memory_id)
         return deleted
 
     async def mark_recalled(self, memory_ids: list[str], ts: float) -> None:
@@ -540,54 +446,32 @@ class MemoryDB:
         memory_types: list[str] | None = None,
     ) -> list[tuple[str, float]]:
         """Return (memory_id, raw cosine -1..1) — best match first."""
+        vec = unit(query_vec)
+        if vec is None:
+            return []
         async with self._lock:
-            if self._vectors is None:
-                return []
-            ids = list(self._vec_ids)
-            callers = np.array(self._vec_callers)
-            types = np.array(self._vec_types)
-            matrix = self._vectors
-
-        vec = np.asarray(query_vec, dtype=np.float32)
-        if matrix.shape[1] != vec.shape[0]:
-            return []
-        norm = np.linalg.norm(vec)
-        if norm == 0:
-            return []
-        sims = matrix @ (vec / norm)  # rows are unit vectors -> cosine
-        # Scope inside the index, not post-hoc, so filtered searches can't be
-        # starved by the global top-k.
-        if caller:
-            sims = np.where((callers == caller) | (callers == ""), sims, -np.inf)
-        if memory_types:
-            sims = np.where(np.isin(types, memory_types), sims, -np.inf)
-        top = np.argsort(sims)[::-1][:limit]
-        return [(ids[i], float(sims[i])) for i in top if np.isfinite(sims[i])]
+            return self.index.search(vec, limit, caller, memory_types)
 
     async def get_vectors(self, memory_ids: list[str]) -> dict[str, np.ndarray]:
         """Unit vectors for the given ids (missing/vectorless ids omitted)."""
         async with self._lock:
-            if self._vectors is None:
-                return {}
-            out = {}
-            for mid in memory_ids:
-                if mid in self._vec_ids:
-                    out[mid] = self._vectors[self._vec_ids.index(mid)]
-            return out
+            return self.index.get(memory_ids)
 
     # ----- lifecycle ---------------------------------------------------------
 
     async def set_status(self, memory_id: str, status: str, superseded_by: str = "") -> bool:
         """Retire (or reactivate) a memory. Non-active rows leave the search
-        index but keep their embedding, so reactivation needs no re-embed."""
+        index but keep their embedding, so a reactivated row is searchable
+        again after the next open() without a re-embed."""
         now = time.time()
 
         def w(conn: sqlite3.Connection):
             if superseded_by:
-                # Never retire a fact in favor of a row that no longer exists
-                # (e.g. the replacement was forgotten while maintenance ran).
+                # Never retire a fact in favor of a row that is gone or was
+                # retired itself while maintenance ran: that could leave no
+                # active copy of the fact at all.
                 exists = conn.execute(
-                    "SELECT 1 FROM memories WHERE id = ?", (superseded_by,)
+                    "SELECT 1 FROM memories WHERE id = ? AND status = 'active'", (superseded_by,)
                 ).fetchone()
                 if exists is None:
                     return False
@@ -600,26 +484,18 @@ class MemoryDB:
             return cur.rowcount > 0
 
         async with self._lock:
-            changed = await asyncio.to_thread(w, self._conn_or_raise())
+            changed = await self._run_locked(w)
             if changed and status != "active":
-                self._evict_vector_locked(memory_id)
+                self.index.remove(memory_id)
         return changed
 
     async def similarity_to(self, memory_ids: list[str], vector: list[float]) -> dict[str, float]:
         """Cosine of `vector` against just the given ids' index rows."""
-        vec = np.asarray(vector, dtype=np.float32)
-        norm = np.linalg.norm(vec)
-        if norm == 0:
+        vec = unit(vector)
+        if vec is None:
             return {}
-        vec = vec / norm
-        async with self._lock:
-            if self._vectors is None or self._vectors.shape[1] != vec.shape[0]:
-                return {}
-            out = {}
-            for mid in memory_ids:
-                if mid in self._vec_ids:
-                    out[mid] = float(self._vectors[self._vec_ids.index(mid)] @ vec)
-            return out
+        rows = await self.get_vectors(memory_ids)
+        return {mid: float(row @ vec) for mid, row in rows.items() if row.shape == vec.shape}
 
     async def merge_into(self, old_id: str, memory, now: float,
                          vector: list[float] | None = None) -> bool:
@@ -631,18 +507,13 @@ class MemoryDB:
         content's embedding) becomes the survivor's embedding; without one,
         the embedding is NULLed and the open() healer re-embeds it.
         Returns False (no writes) when either row is gone or retired."""
-        unit = None
-        if vector is not None:
-            arr = np.asarray(vector, dtype=np.float32)
-            norm = float(np.linalg.norm(arr))
-            if norm > 0 and np.isfinite(norm):
-                unit = arr / norm
-        blob = pack_vector(vector) if unit is not None else None
+        vec = unit(vector) if vector is not None else None
+        blob = np.asarray(vector, dtype=np.float32).tobytes() if vec is not None else None
 
         def w(conn: sqlite3.Connection):
             old = conn.execute(
                 "SELECT content, importance, confidence, entities, topics, caller, "
-                "memory_type FROM memories WHERE id = ? AND status = 'active'", (old_id,)
+                "memory_type, expires_at FROM memories WHERE id = ? AND status = 'active'", (old_id,)
             ).fetchone()
             new = conn.execute(
                 "SELECT 1 FROM memories WHERE id = ? AND status = 'active'", (memory.id,)
@@ -656,19 +527,30 @@ class MemoryDB:
                 json.loads(old["entities"] or "[]") + memory.entities)))
             merged_topics = list(dict.fromkeys(redact(t) for t in (
                 json.loads(old["topics"] or "[]") + memory.topics)))
+            # The newer row is deleted below, so its later expiry must survive
+            # in the merged one. 0 means "never" and wins over any date.
+            expiries = (old["expires_at"] or 0.0, memory.expires_at)
+            expires_at = max(expiries) if all(expiries) else 0.0
+            importance = min(1.0, max(old["importance"], memory.importance) + 0.05)
+            if (
+                old["memory_type"] == MemoryType.EPISODE
+                and max(old["importance"], memory.importance) < EPISODE_TTL_IMPORTANCE_FLOOR <= importance
+            ):
+                expires_at = 0.0  # reinforced past the fade-out line: now kept
             conn.execute(
                 "UPDATE memories SET content = ?, importance = ?, confidence = ?, "
-                "entities = ?, topics = ?, source_count = source_count + 1, "
+                "entities = ?, topics = ?, expires_at = ?, source_count = source_count + 1, "
                 # Adopted content invalidates the old embedding: take the new
                 # text's vector, or NULL so the open() healer re-embeds it.
                 "updated_at = ?, embedding = CASE WHEN ? THEN ? ELSE embedding END "
                 "WHERE id = ?",
                 (
                     memory.content if adopt else old["content"],
-                    min(1.0, max(old["importance"], memory.importance) + 0.05),
+                    importance,
                     max(old["confidence"], memory.confidence),
                     json.dumps(merged_entities),
                     json.dumps(merged_topics),
+                    expires_at,
                     now,
                     1 if adopt else 0,
                     blob,
@@ -680,14 +562,14 @@ class MemoryDB:
             return True, adopt, (old["caller"], old["memory_type"])
 
         async with self._lock:
-            merged, adopted, owner = await asyncio.to_thread(w, self._conn_or_raise())
+            merged, adopted, owner = await self._run_locked(w)
             if merged:
-                self._evict_vector_locked(memory.id)
+                self.index.remove(memory.id)
                 if adopted:
-                    if unit is not None:
-                        self._index_put_locked(old_id, owner[0], owner[1], unit)
+                    if vec is not None:
+                        self._index_put(old_id, owner[0], owner[1], vec)
                     else:
-                        self._evict_vector_locked(old_id)
+                        self.index.remove(old_id)
         return merged
 
     async def expire_due(self, now: float) -> list[str]:
@@ -696,7 +578,7 @@ class MemoryDB:
             ids = [
                 r["id"] for r in conn.execute(
                     "SELECT id FROM memories WHERE status = 'active' "
-                    "AND expires_at > 0 AND expires_at < ?", (now,)
+                    "AND expires_at > 0 AND expires_at <= ?", (now,)
                 ).fetchall()
             ]
             if ids:
@@ -708,9 +590,9 @@ class MemoryDB:
             return ids
 
         async with self._lock:
-            expired = await asyncio.to_thread(w, self._conn_or_raise())
+            expired = await self._run_locked(w)
             for mid in expired:
-                self._evict_vector_locked(mid)
+                self.index.remove(mid)
         return expired
 
     async def purge_dead(self, cutoff: float) -> int:

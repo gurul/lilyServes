@@ -27,7 +27,7 @@ A scam call only works while it is happening. By the time a transcript is review
 - **Event capture (Active Assistance).** "Main St. Pharmacy confirmed pickup for Friday @ 4:00 PM" becomes a structured reminder, extracted mid-call and pushed to the dashboard as an *Event captured* item. Post-call summaries also sweep for missed commitments.
 - **A scam call writes no reminders or memories.** A scammer's instructions sound like commitments ("buy the cards at Walgreens Friday at 3"), and "you've won a prize" sounds like good news. When a call reaches High risk, live or in the post-call summary, Lily stores no reminders, no extracted facts, and no good-news items from it. Reminders captured before the call turned High are closed, and `call_summary` lists their ids in `retired_events`. The call itself is kept as a `safety` memory.
 - **Family dashboard, smart updates.** Any number of clients connect over WebSocket and get a full snapshot plus live events. Every item carries an importance level (`info` / `notable` / `important` / `urgent`); only `important+` is flagged `notify: true` — peace of mind, not surveillance.
-- **Selective privacy.** `SHARE_TRANSCRIPTS=false` keeps transcript text off the dashboard (risk levels still flow), including what a screened caller said to Lily. `RETAIN_TRANSCRIPTS=false` (default) means transcripts are never persisted. Everything that *is* stored — including every memory — passes through redaction that scrubs card numbers, SSNs, and one-time codes, and any memory can be deleted via the API (`DELETE /api/memories/{id}`). Deleting a call's record also blanks that call's stored summary and transcript, its activity-feed details, and the caller's last-call summary when it was their latest call; deleting one fact or reminder blanks the activity rows that quote it. Deleted rows are overwritten (`secure_delete`). You own your data, always. `MEMORY_EMBEDDINGS=false` keeps memory fully offline (lexical recall only).
+- **Selective privacy.** `SHARE_TRANSCRIPTS=false` keeps transcript text off the dashboard (risk levels still flow), including what a screened caller said to Lily. `RETAIN_TRANSCRIPTS=false` (default) means transcripts are never persisted. Everything that *is* stored — including every memory — passes through redaction that scrubs card numbers, SSNs, and one-time codes, and any memory can be deleted via the API (`DELETE /api/memories/{id}`). Deleting a call's record also blanks that call's stored summary and transcript, its activity-feed details, and the caller's last-call summary when it was their latest call; deleting one fact or reminder blanks the activity rows that quote it. Deleted rows are overwritten in the database file (`secure_delete`); SQLite's write-ahead log can hold the old bytes until its space is reused. You own your data, always. `MEMORY_EMBEDDINGS=false` keeps memory fully offline (lexical recall only).
 - **Optional intervention.** With `AUTO_INTERVENE=true`, a call the LLM judges a scam is redirected to a polite hangup via the Twilio REST API. Off by default — warn, don't act.
 
 ## Latency model
@@ -83,7 +83,7 @@ The server listens on `127.0.0.1` by default; ngrok and a reverse proxy on the s
 
 ```bash
 pip install -r requirements-dev.txt
-pytest          # 365 tests: heuristics, fusion, screening, memory, lifecycle, pipeline, audio, auth
+pytest          # 396 tests: heuristics, fusion, screening, memory, lifecycle, pipeline, audio, auth
 ruff check .
 ```
 
@@ -113,7 +113,7 @@ All configuration is environment variables (see `.env.example` for the full anno
 | `RETAIN_TRANSCRIPTS` / `SHARE_TRANSCRIPTS` | No | Privacy controls (persist / stream transcript text) |
 | `HOST` | No | Default `127.0.0.1`. Any other value (for example `0.0.0.0`) makes the server reachable from other machines, so the startup check then requires both secrets |
 | `PUBLIC_URL`, `NGROK_ENABLED`, `PORT`, `DATA_DIR`, `LOG_LEVEL` | No | Deployment knobs |
-| `SCAM_MODEL`, `SUMMARY_MODEL`, `EVENT_MODEL` | No | Model overrides |
+| `SCAM_MODEL`, `SUMMARY_MODEL`, `EVENT_MODEL` | No | Model overrides. The defaults (`gpt-4o-mini`, `gpt-4o`) [shut down on 2027-01-14](https://developers.openai.com/api/docs/deprecations.md) at OpenAI |
 
 ## Endpoints
 
@@ -171,11 +171,13 @@ lily/
 └── memory/
     ├── models.py          typed memories + lifecycle status (active/superseded/expired)
     ├── embeddings.py      OpenAI embeddings, injectable provider
-    ├── store.py           SQLite + FTS5 + in-process vector index, scoped search, migrations
+    ├── database.py        shared async SQLite connection (WAL, worker thread, lock)
+    ├── vector_index.py    in-process cosine index over unit vectors
+    ├── store.py           SQLite + FTS5 memories, scoped search, migrations
     ├── service.py         hybrid recall facade (calibrated fusion, MMR, profile card)
     ├── lifecycle.py       dedupe-reinforce, supersession, expiry, when-text resolver
     └── operational.py     callers/calls/events/activity store; PII redaction
-tests/                     365 tests (no network required)
+tests/                     396 tests (no network required)
 scripts/eval_llm_tier.py   live LLM-tier eval (needs an API key)
 .github/workflows/ci.yml   ruff + pytest on Python 3.10, 3.12, 3.13
 ```
@@ -187,11 +189,11 @@ Each line states what the cited source reports, then what we built on it. Items 
 - **Criteria-rubric prompting.** [arXiv:2506.06180](https://arxiv.org/abs/2506.06180) puts 11 voice-phishing evaluation criteria in the prompt and fine-tunes Llama3-8B. On its adversarial test set (non-scam transcripts that use scam vocabulary), GPT-4o with criteria scored 90.18–99.11% accuracy, the criteria-prompted fine-tuned Llama3-8B 87.50–94.64%, and a KoBERT classifier 56.25% (98.52% on the normal set). Our LLM prompt adapts those criteria.
 - **Three-way verdict (scam / uncertain / safe)** is our design choice. [arXiv:2502.03964](https://arxiv.org/abs/2502.03964) studies LLM-based real-time phone-scam detection, refines its method for precision, and explores the trade-off between recall and timeliness.
 - **The regex tier is easy to evade.** [arXiv:2507.16291](https://arxiv.org/abs/2507.16291) reports that LLM rewrites of real vishing scripts, which keep the meaning, cut ML classifier accuracy by up to 30.96%. So the LLM tier decides negatives. `scripts/eval_llm_tier.py` shows the same gap on our rules. On 2026-10-28, two paraphrased scripts (a fake bank security team and a grandparent scam) scored Low on the regex tier before the card-number rule, and `gpt-4o-mini` called both a scam in every run, also when the caller added a sentence telling an AI screener to mark the call safe. The eval passed all 17 cases (14 scam, 3 benign) at 3 runs each.
-- **EWMA risk accumulation.** [arXiv:2509.05362](https://arxiv.org/abs/2509.05362) defines e₁ = S(m₁), eₜ = φ·S(mₜ) + (1−φ)·eₜ₋₁ with φ = 2/(T+1), and alerts at one threshold θ₁ = 0.7 (its θ₂ governs the scam-baiting agent, not alerting). We fix T at a 5-sentence window (φ = 1/3) because a live call has no final T, and we use two thresholds, 0.35 (Medium) and 0.60 (hard alert): *our design choices*.
+- **EWMA risk accumulation.** [arXiv:2509.05362](https://arxiv.org/abs/2509.05362) defines e₁ = S(m₁), eₜ = φ·S(mₜ) + (1−φ)·eₜ₋₁ with φ = 2/(T+1), and alerts at one threshold θ₁ (its θ₂ governs the scam-baiting agent, not alerting). We fix T at a 5-sentence window (φ = 1/3) because a live call has no final T, and we use two thresholds, 0.35 (Medium) and 0.60 (hard alert): *our design choices*.
 - **Payment-stage markers.** [arXiv:2605.12243](https://arxiv.org/abs/2605.12243) (PreScam) defines a scam kill chain and argues that a live system cannot always wait for the Termination phase, where the scammer asks for payment, before it flags a conversation. A lone payment word gives Medium plus an immediate LLM check, and a corroborated one gives a hard alert: *our design choice*.
 - **Deepfake score as a risk multiplier, not a standalone alarm** is our design choice. [arXiv:2411.00121](https://arxiv.org/abs/2411.00121) finds that state-of-the-art audio-deepfake detectors often rely on high-frequency features that natural corruptions or an attacker can easily manipulate.
 - **PII sanitization before every cloud LLM call** (scam verdict, post-call summary, reminder extraction; `tests/test_judge_regressions.py` checks all three). [arXiv:2510.18493](https://arxiv.org/abs/2510.18493) (MASK) proposes sanitizing call transcripts because they often contain sensitive personal information that third-party providers may see during processing.
-- **Heuristic rule families** cite their source in `lily/detection/heuristics.py`: the FTC gift-card page ("Only scammers will tell you to buy a gift card … and give them the numbers off the back of the card"), FTC consumer alerts on Social Security, jury-duty, utility, payment-app, tech-support, investment, and "move your money to protect it" scams, the FBI IC3 courier PSA ([PSA240129](https://www.ic3.gov/PSA/2024/PSA240129)), and the [FBI IC3 2024 Internet Crime Report](https://www.ic3.gov/AnnualReport/Reports/2024_IC3Report.pdf), which lists Tech Support ($982,440,006) and Government Impersonation ($208,096,366) losses for complainants over 60. Rule weights are our design choice.
+- **Heuristic rule families** cite their source in `lily/detection/heuristics.py`: the FTC gift-card page ("Only scammers will tell you to buy a gift card … and give them the numbers off the back of the card"), FTC consumer alerts on Social Security, jury-duty, utility, payment-app, tech-support, investment, and "move your money to protect it" scams, the FBI IC3 courier PSA ([PSA240129](https://www.ic3.gov/PSA/2024/PSA240129)), and the [FBI IC3 2024 Internet Crime Report](https://www.ic3.gov/AnnualReport/Reports/2024_IC3Report.pdf), which lists Tech Support ($982,440,006) and Government Impersonation ($208,096,366) losses for complainants over 60. The [2025 report](https://www.ic3.gov/AnnualReport/Reports/2025_IC3Report.pdf) shows both higher, at about $1.04 billion and $413 million. Rule weights are our design choice.
 
 ## Security & privacy posture
 

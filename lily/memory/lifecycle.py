@@ -21,21 +21,16 @@ import logging
 import re
 import time
 
-from lily.callers import WITHHELD_CALLERS, is_withheld
+from lily.callers import is_withheld
 from lily.memory.models import Memory, MemoryStatus, MemoryType
 
 log = logging.getLogger("lily.memory.lifecycle")
 
-# Twilio collapses every withheld caller ID onto shared constants, and the app
-# maps withheld callers to "". None of these is an identity: facts from one
-# withheld call must never merge into or supersede another caller's facts.
-ANON_CALLERS = WITHHELD_CALLERS
-
-
 def is_withheld_caller(caller: str | None) -> bool:
-    """True when `caller` names no real identity (empty or a withheld-ID
-    placeholder). The single test every caller-identity guard uses."""
+    """True when `caller` names no real identity: facts from one withheld call
+    must never merge into or supersede another caller's facts."""
     return is_withheld(caller)
+
 
 DAY = 86400.0
 
@@ -103,16 +98,18 @@ def resolve_when(when_text: str, ref_ts: float | None = None) -> float | None:
     else:
         for i, name in enumerate(_WEEKDAYS):
             if name in text or f" {name[:3]} " in f" {text} ":
-                # 0 = today: "Friday at 4 pm" said Friday morning means today;
-                # the past-time check below rolls it forward when it's gone by.
-                day = today + datetime.timedelta(days=(i - now.tm_wday) % 7)
-                from_weekday = True
+                if next_week:
+                    # "Monday next week": that day of the next calendar week
+                    # (weeks start on Monday), however close it is.
+                    day = today + datetime.timedelta(days=7 - now.tm_wday + i)
+                else:
+                    # 0 = today: "Friday at 4 pm" said Friday morning means
+                    # today; the past-time check below rolls it forward when
+                    # it's gone by.
+                    day = today + datetime.timedelta(days=(i - now.tm_wday) % 7)
+                    from_weekday = True
                 break
-        if day is not None and next_week:
-            # "Friday next week": the weekday, then one week on.
-            day += datetime.timedelta(days=7)
-            from_weekday = False
-        elif day is None and next_week:
+        if day is None and next_week:
             day = today + datetime.timedelta(days=7)
         if day is None:
             m = _RE_MONTH_DAY.search(text)
@@ -139,7 +136,7 @@ def resolve_when(when_text: str, ref_ts: float | None = None) -> float | None:
             h = h % 12 + (12 if meridiem == "p" else 0)
             valid = 1 <= int(m.group(1)) <= 12
         else:
-            if h in _BARE_PM_HOURS:
+            if h in _BARE_PM_HOURS or ("tonight" in text and 8 <= h <= 11):
                 h += 12
             valid = h <= 23
         if valid and mi <= 59:
@@ -301,7 +298,12 @@ async def maintain(service, memory: Memory, vector: list[float] | None) -> None:
             SUPERSEDE_COSINE <= cos < DUP_COSINE
             or SUPERSEDE_JACCARD <= sh_jac < DUP_JACCARD
         )
-        if same_subject_band and _shares_subject(memory, old):
+        # Every commitment from one caller lists that caller as an entity, so a
+        # shared entity does not make two errands the same one.
+        same_subject = _shares_subject(memory, old) and (
+            not is_commitment or _commitment_titles_match(memory, old)
+        )
+        if same_subject_band and same_subject:
             if await service.db.set_status(old.id, MemoryStatus.SUPERSEDED, memory.id):
                 if is_commitment:
                     await _fire(service.on_commitment_retired, old.id)

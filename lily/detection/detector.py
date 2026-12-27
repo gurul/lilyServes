@@ -13,7 +13,7 @@ judgment. Sources and design choices (links in README):
   keep the meaning, cut ML classifier accuracy by up to 30.96%. So the regex
   tier is easy to evade, and the LLM tier decides negatives.
 - The verdict is three-way: "scam" / "uncertain" / "safe" (our design
-  choice). UNCERTAIN keeps watching without alerting.
+  choice). UNCERTAIN keeps watching and does not alert by itself.
 - Malformed model output never reads as "safe": any parse failure, non-object
   JSON, or unknown verdict gives "uncertain" (our design choice).
 - A failed model call is not a verdict. It returns "unavailable" (or
@@ -21,7 +21,7 @@ judgment. Sources and design choices (links in README):
   the caller does not feed it to fusion: an outage must not read as "safe"
   and must not replace a real earlier verdict (our design choice).
 
-Transcripts are PII-sanitized (redact) before leaving the process.
+Transcripts are PII-sanitized (redact, in chat_json) before leaving the process.
 arXiv:2510.18493 (MASK) proposes sanitizing call transcripts because they
 "frequently contain sensitive personal information" that third-party LLM
 providers may see.
@@ -33,9 +33,8 @@ import logging
 import time
 
 from lily.config import settings
-from lily.detection.heuristics import score_text
-from lily.memory.operational import redact
-from lily.summarizer import get_client
+from lily.detection.heuristics import HeuristicResult, score_text
+from lily.summarizer import chat_json, get_client
 
 log = logging.getLogger("lily.scam")
 
@@ -104,32 +103,25 @@ def parse_verdict(content: object) -> tuple[str, list[int], str]:
     return verdict, criteria, reasoning
 
 
-async def analyze_scam(transcript: str) -> dict:
+async def analyze_scam(transcript: str, heur: HeuristicResult | None = None) -> dict:
     """Criteria-rubric LLM judgment over a rolling, PII-sanitized window.
 
+    `heur` is the transcript's regex score when the caller already has it.
     Returns {"verdict": ..., "criteria": [...], "reasoning": ..., "signals": [...],
     "available": bool}. Never raises. On API failure "available" is False and
     the verdict is "unavailable" or "uncertain", never "safe".
     """
-    heur = score_text(transcript)
     if not transcript.strip():
         return {
             "verdict": "safe", "criteria": [], "reasoning": "No transcript yet.",
             "signals": [], "available": True,
         }
 
-    window = redact(transcript[-TRANSCRIPT_WINDOW_CHARS:])
+    heur = heur or score_text(transcript)
+    available = True
     try:
-        response = await get_client().chat.completions.create(
-            model=settings.scam_model,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": window},
-            ],
-            temperature=0,
-            max_tokens=150,
-            response_format={"type": "json_object"},
-            timeout=8.0,
+        content = await chat_json(
+            get_client(), settings.scam_model, SYSTEM_PROMPT, transcript[-TRANSCRIPT_WINDOW_CHARS:],
         )
     except Exception as e:
         log.warning("LLM scam analysis failed, deferring to heuristics: %s", e)
@@ -144,14 +136,8 @@ async def analyze_scam(transcript: str) -> dict:
         reasoning = "Automated analysis unavailable." + (
             " Signals: " + ", ".join(heur.signals) if heur.signals else ""
         )
-
     else:
         llm_state["last_ok_at"] = time.time()
-        available = True
-        try:
-            content = response.choices[0].message.content
-        except (AttributeError, IndexError, TypeError):
-            content = None
         verdict, criteria, reasoning = parse_verdict(content)
 
     return {

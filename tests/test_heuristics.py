@@ -1,6 +1,6 @@
 import pytest
 
-from lily.detection.heuristics import max_level, score_text
+from lily.detection.heuristics import TranscriptScorer, max_level, score_text
 
 
 def test_benign_conversation_is_low():
@@ -113,3 +113,38 @@ def test_card_number_request_is_a_payment_stage_marker():
 
     assert "card numbers" in PAYMENT_STAGE_SIGNALS
     assert "card numbers" in CREDENTIAL_SIGNALS
+
+
+SCAM_CALL = [
+    "Hello, this is the Social Security Administration.",
+    "Your benefits will be",
+    "suspended unless you verify your Medicare",
+    "card number with me today.",
+    "You owe $4,500 and there is a warrant",
+    "for your arrest. Don\u2019t tell",
+    "anyone, and go buy gift",
+    "cards right now.",
+]
+
+
+@pytest.mark.parametrize("small_talk", [0, 3, 40])
+def test_transcript_scorer_equals_scoring_the_whole_transcript(small_talk):
+    # Every pattern here completes across two sentences, and with small
+    # talk first it does so past the lookback window.
+    scorer = TranscriptScorer()
+    transcript = ""
+    for sentence in ["The weather was lovely at the lake."] * small_talk + SCAM_CALL:
+        transcript = f"{transcript} {sentence}".strip()
+        assert scorer.update(transcript) == score_text(transcript)
+    assert "gift cards" in scorer.result.signals and "gov impersonation" in scorer.result.signals
+
+
+@pytest.mark.parametrize("before,after", [
+    ("Please buy a gift", "Please buy a gift" + " " * 600 + "card"),    # match longer than the lookback
+    ("x " * 400 + "a gift card", "x " * 400 + "a gift cardigan"),       # text continues mid-word
+    ("a gift card", "something else entirely"),                          # not an append
+])
+def test_transcript_scorer_falls_back_to_a_full_scan(before, after):
+    scorer = TranscriptScorer()
+    scorer.update(before)
+    assert scorer.update(after) == score_text(after)

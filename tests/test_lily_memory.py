@@ -147,7 +147,7 @@ def test_forget_during_embedding_leaves_no_ghost_vector(tmp_path):
         assert await service.forget(m.id) is True  # forget wins the race
         gate.set()
         await _drain(service)()
-        assert m.id not in service.db._vec_ids
+        assert m.id not in service.db.index.ids
         hits = await service.db.vector_search([1.0] * FakeEmbedder.dimensions, 5)
         assert all(mid != m.id for mid, _ in hits)
         await service.close()
@@ -159,8 +159,8 @@ def test_set_embedding_twice_keeps_single_index_row(svc):
         m = await svc.remember("Pharmacy pickup Friday", MemoryType.COMMITMENT)
         await _drain(svc)()
         await svc.db.set_embedding(m.id, [1.0] * FakeEmbedder.dimensions)
-        assert svc.db._vec_ids.count(m.id) == 1
-        assert svc.db._vectors.shape[0] == 1
+        assert svc.db.index.ids.count(m.id) == 1
+        assert len(svc.db.index) == 1
     asyncio.run(run())
 
 
@@ -211,8 +211,8 @@ def test_corrupt_embedding_blob_heals_on_open(tmp_path):
         s2 = MemoryService(str(tmp_path), embedder=FakeEmbedder())
         await s2.open()  # must not crash; corrupt row re-embeds in background
         await _drain(s2)()
-        assert good.id in s2.db._vec_ids
-        assert bad.id in s2.db._vec_ids  # healed via missing_embedding_ids
+        assert good.id in s2.db.index.ids
+        assert bad.id in s2.db.index.ids  # healed via missing_embedding_ids
         await s2.close()
     asyncio.run(run())
 
@@ -577,7 +577,7 @@ def test_set_embedding_skips_retired_row(tmp_path):
         await service.complete_commitment(m.id)  # retired while embed in flight
         gate.set()
         await _drain(service)()
-        assert m.id not in service.db._vec_ids  # no ghost vector for retired rows
+        assert m.id not in service.db.index.ids  # no ghost vector for retired rows
         await service.close()
     asyncio.run(run())
 
